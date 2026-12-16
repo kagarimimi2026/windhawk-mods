@@ -2,7 +2,7 @@
 // @id              minimize-animation-fix
 // @name            Minimize Animation Fix
 // @description     Fixes window minimize animations on Windows 11 so they animate toward the correct taskbar button position even after icons are moved or reordered.
-// @version         1.0.5
+// @version         1.0.7
 // @author          Mimi Kagari
 // @include         explorer.exe
 // @compilerOptions -luser32 -lcomctl32 -luiautomationcore -lole32 -loleaut32 -lpsapi
@@ -222,8 +222,8 @@ static DWORD WINAPI RefreshThreadProc(LPVOID)
         if (g_bStopping.load(std::memory_order_relaxed)) break;
         if (waitRes != WAIT_OBJECT_0) continue;
 
-        // Debounce bursts (e.g. Win+D, window switches, icon drag settling).
-        Sleep(150);
+        // Debounce bursts (e.g. Win+D, opening/closing multiple windows, icon drags).
+        Sleep(250);
         if (g_bStopping.load(std::memory_order_relaxed)) break;
         ResetEvent(g_hRefreshEvent);
 
@@ -243,6 +243,9 @@ static DWORD WINAPI RefreshThreadProc(LPVOID)
         AcquireSRWLockExclusive(&g_cacheLock);
         g_cachedButtons.swap(fresh);
         ReleaseSRWLockExclusive(&g_cacheLock);
+
+        // Cooldown so rapid window churn can't hammer UIA back-to-back.
+        Sleep(500);
     }
 
     if (SUCCEEDED(hrCom)) CoUninitialize();
@@ -284,7 +287,19 @@ static bool ContainsCaseInsensitive(const std::wstring& haystack, const std::wst
     return it != haystack.end();
 }
 
-static BOOL LookupCachedButtonRect(HWND hwnd, RECT* pOutRect, bool allowShowDesktopFallback)
+static bool IsTaskbarEligibleWindow(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (exStyle & WS_EX_APPWINDOW) return true;
+    if (exStyle & WS_EX_TOOLWINDOW) return false;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return false;
+    return true;
+}
+
+static BOOL LookupCachedButtonRect(HWND hwnd, RECT* pOutRect,
+                                   bool allowAppMatch,
+                                   bool allowShowDesktopFallback)
 {
     DWORD targetPid = 0;
     GetWindowThreadProcessId(hwnd, &targetPid);
@@ -310,6 +325,8 @@ static BOOL LookupCachedButtonRect(HWND hwnd, RECT* pOutRect, bool allowShowDesk
             }
             continue;
         }
+
+        if (!allowAppMatch) continue;
 
         int score = 0;
         if (!targetTitle.empty()) {
@@ -363,34 +380,100 @@ static BOOL LookupCachedButtonRect(HWND hwnd, RECT* pOutRect, bool allowShowDesk
 static UINT              g_wmShellHook = 0;
 static SRWLOCK           g_subclassedLock = SRWLOCK_INIT;
 static std::vector<HWND> g_subclassedHwnds;
+static ULONGLONG         g_lastShowDesktopTick = 0;
+
+static bool IsCursorOnShowDesktopArea()
+{
+    POINT pt = {};
+    if (!GetCursorPos(&pt)) return false;
+
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    bool onShowDesktop = false;
+
+    AcquireSRWLockShared(&g_cacheLock);
+    for (const auto& btn : g_cachedButtons) {
+        if (btn.isShowDesktop && btn.hMon == hMon) {
+            RECT rc = btn.rc;
+            InflateRect(&rc, 8, 8);
+            if (PtInRect(&rc, pt)) {
+                onShowDesktop = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_cacheLock);
+
+    if (onShowDesktop) return true;
+
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(hMon, &mi)) {
+        if (pt.x >= mi.rcMonitor.right - 24 && pt.y >= mi.rcWork.bottom) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsShowDesktopInProgress()
+{
+    ULONGLONG now = GetTickCount64();
+
+    bool winDown = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                   ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+    bool dmDown  = ((GetAsyncKeyState('D') & 0x8000) != 0) ||
+                   ((GetAsyncKeyState('M') & 0x8000) != 0);
+
+    if ((winDown && dmDown) || IsCursorOnShowDesktopArea()) {
+        g_lastShowDesktopTick = now;
+        return true;
+    }
+
+    return (g_lastShowDesktopTick != 0 && (now - g_lastShowDesktopTick) < 600);
+}
 
 static LRESULT CALLBACK TaskmanSubclassProc(HWND hWnd, UINT uMsg,
                                             WPARAM wParam, LPARAM lParam,
                                             DWORD_PTR dwRefData)
 {
+    if (uMsg == WM_COMMAND) {
+        WORD cmd = LOWORD(wParam);
+        if (cmd == 407 || cmd == 419) { // ToggleDesktop / MinimizeAll
+            g_lastShowDesktopTick = GetTickCount64();
+        }
+    }
+
     if (g_wmShellHook && uMsg == g_wmShellHook) {
         if (wParam == HSHELL_GETMINRECT && lParam) {
             LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
 
             auto* pInfo = reinterpret_cast<SHELLHOOKINFO16*>(lParam);
-            if (pInfo && pInfo->hwnd) {
-                bool origEmpty = (pInfo->rc.right <= pInfo->rc.left ||
-                                  pInfo->rc.bottom <= pInfo->rc.top);
+            if (pInfo && pInfo->hwnd && IsTaskbarEligibleWindow(pInfo->hwnd)) {
+                bool showDesktop = IsShowDesktopInProgress();
 
-                // If Explorer left the rect empty (common during Show Desktop / Win+D)
-                // or returned false, fall back to the Show Desktop button so the
-                // minimize animation is never dropped.
-                bool allowFallback = (!res || origEmpty);
+                // During Show Desktop (Win+D / Win+M / Show Desktop button):
+                // - If show_desktop_to_buttons is enabled: match each app's button
+                //   (falling back to Show Desktop button if unmatched).
+                // - If show_desktop_to_buttons is disabled: animate straight to the
+                //   Show Desktop button.
+                // Outside Show Desktop (normal minimize/restore & tray-opened apps):
+                // - Only override when a real taskbar button matches; never fall
+                //   back to the Show Desktop button.
+                bool allowFallback = showDesktop;
+                bool allowAppMatch = (!showDesktop || g_settings.showDesktopToButtons);
+
+                LOG(L"HSHELL_GETMINRECT HWND %p: res=%lld origRc=[%d,%d,%d,%d] showDesktop=%d allowAppMatch=%d",
+                    (void*)pInfo->hwnd, (long long)res,
+                    pInfo->rc.left, pInfo->rc.top, pInfo->rc.right, pInfo->rc.bottom,
+                    showDesktop ? 1 : 0, allowAppMatch ? 1 : 0);
 
                 RECT rcFixed = {};
-                if (LookupCachedButtonRect(pInfo->hwnd, &rcFixed, allowFallback)) {
+                if (LookupCachedButtonRect(pInfo->hwnd, &rcFixed, allowAppMatch, allowFallback)) {
                     pInfo->rc.left   = ClampToShort(rcFixed.left);
                     pInfo->rc.top    = ClampToShort(rcFixed.top);
                     pInfo->rc.right  = ClampToShort(rcFixed.right);
                     pInfo->rc.bottom = ClampToShort(rcFixed.bottom);
 
-                    LOG(L"HSHELL_GETMINRECT HWND %p (origEmpty=%d) -> rc16=[%d,%d,%d,%d]",
-                        (void*)pInfo->hwnd, origEmpty ? 1 : 0,
+                    LOG(L"  -> Overwrote rc16=[%d,%d,%d,%d]",
                         pInfo->rc.left, pInfo->rc.top, pInfo->rc.right, pInfo->rc.bottom);
                     TriggerCacheRefresh();
                     return TRUE;
@@ -399,13 +482,11 @@ static LRESULT CALLBACK TaskmanSubclassProc(HWND hWnd, UINT uMsg,
             return res;
         }
 
-        if (wParam == HSHELL_WINDOWCREATED || wParam == HSHELL_WINDOWDESTROYED ||
-            wParam == HSHELL_WINDOWACTIVATED)
-        {
+        if (wParam == HSHELL_WINDOWCREATED || wParam == HSHELL_WINDOWDESTROYED) {
             TriggerCacheRefresh();
         }
-    } else if (uMsg == WM_DISPLAYCHANGE || uMsg == WM_SETTINGCHANGE ||
-               uMsg == WM_LBUTTONUP || uMsg == WM_CAPTURECHANGED)
+    } else if (uMsg == WM_DISPLAYCHANGE || uMsg == WM_LBUTTONUP ||
+               uMsg == WM_CAPTURECHANGED)
     {
         TriggerCacheRefresh();
     }
